@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/ecdh"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -165,7 +166,7 @@ func (s *BotServer) handleDatagram(data []byte, remote *net.UDPAddr) {
 	case protocol.PktC2SAuthConfirm:
 		s.handleAuthConfirm(sess, payload, remote)
 	case protocol.PktC2SDisconnect:
-		s.handleDisconnect(sess)
+		s.handleDisconnect(sess, payload)
 	case protocol.PktC2SProbeResp:
 		s.handleProbeResp(sess, payload)
 	case protocol.PktC2STickTelemetry:
@@ -236,8 +237,11 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 	cur = cur[32:]
 	serverAddr, _, _ := protocol.ReadStr(cur)
 
-	serverPriv, err := ecdh.X25519().GenerateKey(nil)
+	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
+		line := fmt.Sprintf("handshake key generation failed ip=%s err=%v", remote.String(), err)
+		log.Printf("[AUTH] %s", line)
+		s.batcher.Enqueue(webhook.ChannelFailed, remote.IP.String(), line)
 		return
 	}
 
@@ -252,7 +256,9 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 	}
 
 	s.mu.Lock()
+	var replaced *Session
 	if old := s.byAddr[remote.String()]; old != nil {
+		replaced = old
 		delete(s.bySID, old.ID)
 		delete(s.byAddr, remote.String())
 	}
@@ -276,6 +282,15 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 	s.byAddr[remote.String()] = sess
 	s.mu.Unlock()
 
+	if replaced != nil && replaced.Active {
+		line := fmt.Sprintf("DISCONNECTED ip=%s target=%s reason=session_replaced", replaced.Addr.IP.String(), replaced.TargetServer)
+		log.Printf("[DISC] player=%q xuid=%d %s", replaced.Gamertag, replaced.XUID, line)
+		s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(replaced, replaced.Addr), line)
+	}
+	line := fmt.Sprintf("CONNECTING ip=%s mc=%s target=%s", remote.IP.String(), gameVer, serverAddr)
+	log.Printf("[CONN] player=%q xuid=%d %s", gamertag, xuid, line)
+	s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, remote), line)
+
 	resp := make([]byte, 0, 32+32+4)
 	resp = append(resp, serverPriv.PublicKey().Bytes()...)
 	resp = append(resp, serverNonce[:]...)
@@ -288,8 +303,9 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 
 func (s *BotServer) handleAuthConfirm(sess *Session, payload []byte, remote *net.UDPAddr) {
 	if sess == nil || len(payload) < 32 {
-		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote),
-			fmt.Sprintf("invalid C2S_AUTH_CONFIRM from %s", remote.String()))
+		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=invalid_or_missing_session", remote.String())
+		log.Printf("[AUTH] %s", line)
+		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote), line)
 		return
 	}
 
@@ -298,8 +314,9 @@ func (s *BotServer) handleAuthConfirm(sess *Session, payload []byte, remote *net
 	mac.Write(sess.ServerNonce[:])
 	expected := mac.Sum(nil)
 	if !hmac.Equal(payload[:32], expected) {
-		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote),
-			fmt.Sprintf("auth HMAC mismatch ip=%s", remote.String()))
+		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=hmac_mismatch", remote.String())
+		log.Printf("[AUTH] player=%q %s", sess.Gamertag, line)
+		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote), line)
 		return
 	}
 
@@ -319,18 +336,45 @@ func (s *BotServer) handleAuthConfirm(sess *Session, payload []byte, remote *net
 	s.sendPacket(sess, protocol.PktS2CWelcome, 0x01, welcome)
 }
 
-func (s *BotServer) handleDisconnect(sess *Session) {
+func disconnectReason(raw byte) string {
+	switch raw {
+	case 1:
+		return "player_left"
+	case 2:
+		return "game_shutdown"
+	case 3:
+		return "signature_failure"
+	case 4:
+		return "tamper_detected"
+	case 255:
+		return "timeout"
+	default:
+		return fmt.Sprintf("unknown_%d", raw)
+	}
+}
+
+func (s *BotServer) handleDisconnect(sess *Session, payload []byte) {
 	if sess == nil {
 		return
+	}
+	reason := "unspecified"
+	detail := ""
+	if len(payload) > 0 {
+		reason = disconnectReason(payload[0])
+		if len(payload) > 1 {
+			if parsed, rest, err := protocol.ReadStr(payload[1:]); err == nil && len(rest) == 0 {
+				detail = parsed
+			}
+		}
 	}
 	s.mu.Lock()
 	delete(s.bySID, sess.ID)
 	delete(s.byAddr, sess.Addr.String())
 	s.mu.Unlock()
 
-	log.Printf("[DISC] player=%q xuid=%d ip=%s", sess.Gamertag, sess.XUID, sess.Addr.String())
+	log.Printf("[DISC] player=%q xuid=%d ip=%s reason=%s detail=%q", sess.Gamertag, sess.XUID, sess.Addr.String(), reason, detail)
 	s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, sess.Addr),
-		fmt.Sprintf("DISCONNECTED ip=%s target=%s reason=client_disconnect", sess.Addr.IP.String(), sess.TargetServer))
+		fmt.Sprintf("DISCONNECTED ip=%s target=%s reason=%s detail=%q", sess.Addr.IP.String(), sess.TargetServer, reason, detail))
 }
 
 func (s *BotServer) handleProbeResp(sess *Session, payload []byte) {
@@ -417,11 +461,13 @@ func (s *BotServer) handleCombatEvent(sess *Session, payload []byte) {
 		return
 	}
 	tick := binary.BigEndian.Uint64(payload[0:8])
-	dist := protocol.ReadFloat32(payload[72:76])
-	if dist > 3.10 {
-		s.batcher.Enqueue(webhook.ChannelLogs, s.playerLabel(sess, sess.Addr),
-			fmt.Sprintf("[COMBAT] tick=%d reach=%.3f", tick, dist))
-	}
+	dist := protocol.ReadFloat32(payload[80:84])
+	margin := protocol.ReadFloat32(payload[84:88])
+	attacks := binary.BigEndian.Uint16(payload[88:90])
+	rtt := binary.BigEndian.Uint32(payload[90:94])
+	line := fmt.Sprintf("[COMBAT] tick=%d reach=%.3f hitbox_margin=%.3f attacks=%d rtt_ms=%d", tick, dist, margin, attacks, rtt)
+	log.Printf("[COMBAT] player=%q %s", sess.Gamertag, line)
+	s.batcher.Enqueue(webhook.ChannelLogs, s.playerLabel(sess, sess.Addr), line)
 }
 
 func (s *BotServer) handleDetectionFlag(sess *Session, payload []byte) {
