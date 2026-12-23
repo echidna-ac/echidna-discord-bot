@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
@@ -31,9 +32,11 @@ type Session struct {
 	SessionKey         []byte
 	Active             bool
 	Gamertag           string
-	XUID               uint64
 	GameVersion        string
 	TargetServer       string
+	Cookie             [16]byte
+	HelloPayload       []byte
+	ChallengePayload   []byte
 	LastSeen           time.Time
 	TxSeq              uint32
 	RxSeq              uint32
@@ -48,13 +51,14 @@ type Session struct {
 }
 
 type BotServer struct {
-	conn    *net.UDPConn
-	batcher *webhook.Batcher
-	mu      sync.Mutex
-	bySID   map[uint64]*Session
-	byAddr  map[string]*Session
-	nextSID uint64
-	quit    chan struct{}
+	conn      *net.UDPConn
+	batcher   *webhook.Batcher
+	mu        sync.Mutex
+	bySID     map[uint64]*Session
+	byAddr    map[string]*Session
+	nextSID   uint64
+	cookieKey []byte
+	quit      chan struct{}
 }
 
 func NewBotServer(bindAddr string, batcher *webhook.Batcher) (*BotServer, error) {
@@ -67,12 +71,13 @@ func NewBotServer(bindAddr string, batcher *webhook.Batcher) (*BotServer, error)
 		return nil, err
 	}
 	return &BotServer{
-		conn:    conn,
-		batcher: batcher,
-		bySID:   make(map[uint64]*Session),
-		byAddr:  make(map[string]*Session),
-		nextSID: 1,
-		quit:    make(chan struct{}),
+		conn:      conn,
+		batcher:   batcher,
+		bySID:     make(map[uint64]*Session),
+		byAddr:    make(map[string]*Session),
+		nextSID:   1,
+		cookieKey: protocol.RandomBytes(32),
+		quit:      make(chan struct{}),
 	}, nil
 }
 
@@ -107,7 +112,7 @@ func (s *BotServer) Close() {
 
 func (s *BotServer) playerLabel(sess *Session, remote *net.UDPAddr) string {
 	if sess != nil && sess.Gamertag != "" {
-		return fmt.Sprintf("%s (xuid=%d)", sess.Gamertag, sess.XUID)
+		return sess.Gamertag
 	}
 	if remote != nil {
 		return remote.IP.String()
@@ -130,16 +135,19 @@ func (s *BotServer) handleDatagram(data []byte, remote *net.UDPAddr) {
 	if sess == nil && pktType == protocol.PktC2SHello {
 		sess = s.byAddr[remote.String()]
 	}
-	var key []byte
-	if sess != nil && sess.Active {
+	key := protocol.BootstrapKey
+	if sess != nil && len(sess.SessionKey) > 0 && (pktType != protocol.PktC2SHello || sid != 0) {
 		key = sess.SessionKey
 	}
 	s.mu.Unlock()
 
 	hdr, payload, err := protocol.OpenPacket(data, key)
 	if err != nil {
+		line := fmt.Sprintf("packet rejected type=0x%02X sid=%d ip=%s err=%v",
+			pktType, sid, remote.IP.String(), err)
+		log.Printf("[UDP_RX] %s remote=%s", line, remote.String())
 		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote),
-			fmt.Sprintf("packet rejected ip=%s err=%v", remote.String(), err))
+			line)
 		return
 	}
 
@@ -162,7 +170,7 @@ func (s *BotServer) handleDatagram(data []byte, remote *net.UDPAddr) {
 
 	switch hdr.Type {
 	case protocol.PktC2SHello:
-		s.handleHello(payload, remote)
+		s.handleHello(payload, remote, hdr.Seq)
 	case protocol.PktC2SAuthConfirm:
 		s.handleAuthConfirm(sess, payload, remote)
 	case protocol.PktC2SDisconnect:
@@ -175,6 +183,11 @@ func (s *BotServer) handleDatagram(data []byte, remote *net.UDPAddr) {
 		s.handleCombatEvent(sess, payload)
 	case protocol.PktC2SDetectionFlag:
 		s.handleDetectionFlag(sess, payload)
+	}
+
+	if sess != nil && hdr.Flags&0x01 != 0 {
+		// Reliable client packets need an immediate ACK or the DLL retransmits them.
+		s.sendPacket(sess, protocol.PktAck, 0, nil)
 	}
 }
 
@@ -189,8 +202,8 @@ func (s *BotServer) sendPacket(sess *Session, pktType uint8, flags uint8, payloa
 		Ack:       sess.RxSeq,
 		AckBits:   sess.AckBits,
 	}
-	var key []byte
-	if sess.Active {
+	key := protocol.BootstrapKey
+	if pktType != protocol.PktS2CChallenge && len(sess.SessionKey) > 0 {
 		key = sess.SessionKey
 	}
 	addr := sess.Addr
@@ -203,7 +216,7 @@ func (s *BotServer) sendPacket(sess *Session, pktType uint8, flags uint8, payloa
 	_, _ = s.conn.WriteToUDP(pkt, addr)
 }
 
-func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
+func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr, seq uint32) {
 	if len(payload) < 4 {
 		return
 	}
@@ -223,7 +236,6 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 	copy(clientPub, cur[:32])
 	cur = cur[32:]
 
-	xuid := binary.BigEndian.Uint64(cur[:8])
 	cur = cur[8:]
 	cur = cur[8:]
 	cur = cur[16:]
@@ -235,7 +247,31 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 		return
 	}
 	cur = cur[32:]
-	serverAddr, _, _ := protocol.ReadStr(cur)
+	serverAddr, remaining, err := protocol.ReadStr(cur)
+	if err != nil || len(remaining) != 0 {
+		s.batcher.Enqueue(webhook.ChannelFailed, remote.IP.String(),
+			fmt.Sprintf("malformed C2S_HELLO target address from %s", remote.String()))
+		return
+	}
+
+	s.mu.Lock()
+	if old := s.byAddr[remote.String()]; old != nil && bytes.Equal(old.HelloPayload, payload) {
+		pending := !old.Active
+		s.mu.Unlock()
+		if pending && len(old.ChallengePayload) > 0 {
+			s.sendPacket(old, protocol.PktS2CChallenge, 0x01, old.ChallengePayload)
+		}
+		return
+	}
+	var replaced *Session
+	if old := s.byAddr[remote.String()]; old != nil {
+		replaced = old
+		delete(s.bySID, old.ID)
+		delete(s.byAddr, remote.String())
+	}
+	sid := s.nextSID
+	s.nextSID++
+	s.mu.Unlock()
 
 	serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
@@ -250,89 +286,106 @@ func (s *BotServer) handleHello(payload []byte, remote *net.UDPAddr) {
 
 	sessKey, err := protocol.DeriveSessionKey(serverPriv, clientPub, clientNonce[:], serverNonce[:])
 	if err != nil {
-		s.batcher.Enqueue(webhook.ChannelFailed, fmt.Sprintf("%s (xuid=%d)", gamertag, xuid),
+		s.batcher.Enqueue(webhook.ChannelFailed, gamertag,
 			fmt.Sprintf("handshake key derivation failed ip=%s err=%v", remote.String(), err))
 		return
 	}
 
-	s.mu.Lock()
-	var replaced *Session
-	if old := s.byAddr[remote.String()]; old != nil {
-		replaced = old
-		delete(s.bySID, old.ID)
-		delete(s.byAddr, remote.String())
-	}
-	sid := s.nextSID
-	s.nextSID++
+	mac := hmac.New(sha256.New, s.cookieKey)
+	mac.Write([]byte(remote.String()))
+	mac.Write(clientNonce[:])
+	var cookie [16]byte
+	copy(cookie[:], mac.Sum(nil)[:16])
+
+	challenge := make([]byte, 0, 8+32+32+16+4+4)
+	var u64 [8]byte
+	binary.BigEndian.PutUint64(u64[:], sid)
+	challenge = append(challenge, u64[:]...)
+	challenge = append(challenge, serverNonce[:]...)
+	challenge = append(challenge, serverPriv.PublicKey().Bytes()...)
+	challenge = append(challenge, cookie[:]...)
+	var u32 [4]byte
+	binary.BigEndian.PutUint32(u32[:], protocol.DefaultProbeIntervalMs)
+	challenge = append(challenge, u32[:]...)
+	binary.BigEndian.PutUint32(u32[:], protocol.DefaultHeartbeatTimeoutMs)
+	challenge = append(challenge, u32[:]...)
+
 	sess := &Session{
-		ID:            sid,
-		Addr:          remote,
-		ServerPriv:    serverPriv,
-		ClientNonce:   clientNonce,
-		ServerNonce:   serverNonce,
-		SessionKey:    sessKey,
-		Gamertag:      gamertag,
-		XUID:          xuid,
-		GameVersion:   gameVer,
-		TargetServer:  serverAddr,
-		LastSeen:      time.Now(),
-		PendingProbes: make(map[uint32]PendingProbe),
+		ID:               sid,
+		Addr:             remote,
+		ServerPriv:       serverPriv,
+		ClientNonce:      clientNonce,
+		ServerNonce:      serverNonce,
+		SessionKey:       sessKey,
+		Gamertag:         gamertag,
+		GameVersion:      gameVer,
+		TargetServer:     serverAddr,
+		Cookie:           cookie,
+		HelloPayload:     append([]byte(nil), payload...),
+		ChallengePayload: challenge,
+		LastSeen:         time.Now(),
+		RxSeq:            seq,
+		PendingProbes:    make(map[uint32]PendingProbe),
 	}
+	s.mu.Lock()
 	s.bySID[sid] = sess
 	s.byAddr[remote.String()] = sess
 	s.mu.Unlock()
 
 	if replaced != nil && replaced.Active {
 		line := fmt.Sprintf("DISCONNECTED ip=%s target=%s reason=session_replaced", replaced.Addr.IP.String(), replaced.TargetServer)
-		log.Printf("[DISC] player=%q xuid=%d %s", replaced.Gamertag, replaced.XUID, line)
+		log.Printf("[DISC] player=%q %s", replaced.Gamertag, line)
 		s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(replaced, replaced.Addr), line)
 	}
 	line := fmt.Sprintf("CONNECTING ip=%s mc=%s target=%s", remote.IP.String(), gameVer, serverAddr)
-	log.Printf("[CONN] player=%q xuid=%d %s", gamertag, xuid, line)
+	log.Printf("[CONN] player=%q %s", gamertag, line)
 	s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, remote), line)
 
-	resp := make([]byte, 0, 32+32+4)
-	resp = append(resp, serverPriv.PublicKey().Bytes()...)
-	resp = append(resp, serverNonce[:]...)
-	var flags [4]byte
-	binary.BigEndian.PutUint32(flags[:], 0x01)
-	resp = append(resp, flags[:]...)
-
-	s.sendPacket(sess, protocol.PktS2CChallenge, 0x01, resp)
+	s.sendPacket(sess, protocol.PktS2CChallenge, 0x01, challenge)
 }
 
 func (s *BotServer) handleAuthConfirm(sess *Session, payload []byte, remote *net.UDPAddr) {
-	if sess == nil || len(payload) < 32 {
+	if sess == nil || len(payload) < 16+32+1+1+4 {
 		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=invalid_or_missing_session", remote.String())
 		log.Printf("[AUTH] %s", line)
 		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote), line)
 		return
 	}
 
+	if !hmac.Equal(payload[:16], sess.Cookie[:]) {
+		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=bad_cookie", remote.String())
+		log.Printf("[AUTH] player=%q %s", sess.Gamertag, line)
+		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote), line)
+		return
+	}
 	mac := hmac.New(sha256.New, sess.SessionKey)
-	mac.Write(sess.ClientNonce[:])
-	mac.Write(sess.ServerNonce[:])
-	expected := mac.Sum(nil)
-	if !hmac.Equal(payload[:32], expected) {
-		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=hmac_mismatch", remote.String())
+	mac.Write(sess.HelloPayload)
+	mac.Write(sess.ChallengePayload)
+	if !hmac.Equal(payload[16:48], mac.Sum(nil)) {
+		line := fmt.Sprintf("AUTH_FAILED ip=%s reason=transcript_hmac_mismatch", remote.String())
 		log.Printf("[AUTH] player=%q %s", sess.Gamertag, line)
 		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, remote), line)
 		return
 	}
 
 	s.mu.Lock()
+	alreadyActive := sess.Active
 	sess.Active = true
 	s.mu.Unlock()
+	if !alreadyActive {
+		log.Printf("[CONN] player=%q game=%s target=%s ip=%s hooks_ok=%t sig_mask=0x%X",
+			sess.Gamertag, sess.GameVersion, sess.TargetServer, remote.String(), payload[49] == 1, binary.BigEndian.Uint32(payload[50:54]))
+		s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, remote),
+			fmt.Sprintf("CONNECTED ip=%s mc=%s target=%s hooks_ok=%t sig_mask=0x%X",
+				remote.IP.String(), sess.GameVersion, sess.TargetServer, payload[49] == 1, binary.BigEndian.Uint32(payload[50:54])))
+	}
 
-	log.Printf("[CONN] player=%q xuid=%d game=%s target=%s ip=%s",
-		sess.Gamertag, sess.XUID, sess.GameVersion, sess.TargetServer, remote.String())
-
-	s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, remote),
-		fmt.Sprintf("CONNECTED ip=%s mc=%s target=%s", remote.IP.String(), sess.GameVersion, sess.TargetServer))
-
-	welcome := make([]byte, 8)
-	binary.BigEndian.PutUint32(welcome[0:4], 100)
-	binary.BigEndian.PutUint32(welcome[4:8], uint32(protocol.ProbeInterval/time.Millisecond))
+	welcome := make([]byte, 0, 1+8+2+len("Welcome to Echidna"))
+	welcome = append(welcome, 0)
+	var serverTime [8]byte
+	binary.BigEndian.PutUint64(serverTime[:], uint64(time.Now().UnixMilli()))
+	welcome = append(welcome, serverTime[:]...)
+	welcome = protocol.WriteStr(welcome, "Welcome to Echidna")
 	s.sendPacket(sess, protocol.PktS2CWelcome, 0x01, welcome)
 }
 
@@ -372,28 +425,31 @@ func (s *BotServer) handleDisconnect(sess *Session, payload []byte) {
 	delete(s.byAddr, sess.Addr.String())
 	s.mu.Unlock()
 
-	log.Printf("[DISC] player=%q xuid=%d ip=%s reason=%s detail=%q", sess.Gamertag, sess.XUID, sess.Addr.String(), reason, detail)
+	log.Printf("[DISC] player=%q ip=%s reason=%s detail=%q", sess.Gamertag, sess.Addr.String(), reason, detail)
 	s.batcher.Enqueue(webhook.ChannelConnections, s.playerLabel(sess, sess.Addr),
 		fmt.Sprintf("DISCONNECTED ip=%s target=%s reason=%s detail=%q", sess.Addr.IP.String(), sess.TargetServer, reason, detail))
 }
 
 func (s *BotServer) handleProbeResp(sess *Session, payload []byte) {
-	if sess == nil || len(payload) < 4+1+8+4 {
+	if sess == nil || len(payload) < 4+1+8+8+2 {
 		return
 	}
 	probeID := binary.BigEndian.Uint32(payload[0:4])
 	probeType := payload[4]
 	gameTick := binary.BigEndian.Uint64(payload[5:13])
-	resLen := int(binary.BigEndian.Uint32(payload[13:17]))
-	if len(payload) < 17+resLen {
+	// Client replies also carry an 8-byte QPC timestamp after gameTick.
+	resLen := int(binary.BigEndian.Uint16(payload[21:23]))
+	if len(payload) < 23+resLen {
 		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, sess.Addr),
 			fmt.Sprintf("probe_resp truncated probe_id=%d", probeID))
 		return
 	}
-	res := payload[17 : 17+resLen]
+	res := payload[23 : 23+resLen]
 
 	s.mu.Lock()
 	rec, ok := sess.PendingProbes[probeID]
+	knownProbe := probeID <= sess.NextProbeID
+	latestProbe := sess.NextProbeID
 	if ok {
 		delete(sess.PendingProbes, probeID)
 		sess.MissedProbes = 0
@@ -401,8 +457,10 @@ func (s *BotServer) handleProbeResp(sess *Session, payload []byte) {
 	s.mu.Unlock()
 
 	if !ok {
-		s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, sess.Addr),
-			fmt.Sprintf("unsolicited or malformed probe_id=%d", probeID))
+		if !knownProbe {
+			s.batcher.Enqueue(webhook.ChannelFailed, s.playerLabel(sess, sess.Addr),
+				fmt.Sprintf("unsolicited probe_id=%d latest=%d", probeID, latestProbe))
+		}
 		return
 	}
 
@@ -549,12 +607,13 @@ func (s *BotServer) probeLoop() {
 					SentAt: now,
 				}
 
-				buf := make([]byte, 4+1+16+4+4)
+				params := buildProbeParams(pType)
+				buf := make([]byte, 4+1+16+2+len(params))
 				binary.BigEndian.PutUint32(buf[0:4], pid)
 				buf[4] = pType
 				copy(buf[5:21], nonce[:])
-				binary.BigEndian.PutUint32(buf[21:25], 0)
-				binary.BigEndian.PutUint32(buf[25:29], 64)
+				binary.BigEndian.PutUint16(buf[21:23], uint16(len(params)))
+				copy(buf[23:], params)
 
 				sends = append(sends, toSend{sess: sess, payload: buf})
 			}
@@ -578,5 +637,24 @@ func (s *BotServer) probeLoop() {
 				s.sendPacket(item.sess, protocol.PktS2CProbeReq, 0x01, item.payload)
 			}
 		}
+	}
+}
+
+func buildProbeParams(probeType uint8) []byte {
+	switch probeType {
+	case protocol.ProbeMemorySlice:
+		params := make([]byte, 7)
+		params[0] = 0
+		binary.BigEndian.PutUint32(params[1:5], 0)
+		binary.BigEndian.PutUint16(params[5:7], 64)
+		return params
+	case protocol.ProbeWorldSample:
+		return []byte{0, 0xFF, 0, 0, 0, 0, 0, 1, 0}
+	case protocol.ProbeBedsimOracle:
+		params := make([]byte, 69)
+		params[0] = 3
+		return params
+	default:
+		return nil
 	}
 }

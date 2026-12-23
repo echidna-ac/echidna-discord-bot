@@ -34,10 +34,12 @@ const (
 	ProbeIntegrityAudit     uint8 = 0x05
 	ProbeRuntimeAttestation uint8 = 0x06
 
-	ProbeInterval    = 5 * time.Second
-	ProbeTimeout     = 15 * time.Second
-	SessionIdleLimit = 45 * time.Second
-	MaxMissedProbes  = 3
+	ProbeInterval             = 2500 * time.Millisecond
+	ProbeTimeout              = 10 * time.Second
+	SessionIdleLimit          = 45 * time.Second
+	MaxMissedProbes           = 3
+	DefaultProbeIntervalMs    = uint32(2500)
+	DefaultHeartbeatTimeoutMs = uint32(10000)
 
 	DefaultBatchSeconds = 30
 	DefaultBindAddr     = "0.0.0.0:4466"
@@ -51,6 +53,13 @@ const (
 	DisconnectReasonNormal  uint8 = 0x00
 	DisconnectReasonTimeout uint8 = 0x01
 )
+
+var BootstrapKey = []byte{
+	0x45, 0x43, 0x48, 0x49, 0x44, 0x4E, 0x41, 0x5F,
+	0x42, 0x4F, 0x4F, 0x54, 0x53, 0x54, 0x52, 0x41,
+	0x50, 0x5F, 0x4B, 0x45, 0x59, 0x5F, 0x56, 0x31,
+	0x5F, 0x34, 0x34, 0x36, 0x36, 0x5F, 0x30, 0x31,
+}
 
 var checkNames = map[uint16]string{
 	0x0101: "MovementSimulation",

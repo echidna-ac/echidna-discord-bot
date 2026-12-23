@@ -37,11 +37,17 @@ type discordPayload struct {
 	Content string `json:"content"`
 }
 
+type queuedLine struct {
+	Time  string
+	Text  string
+	Count int
+}
+
 type Batcher struct {
 	cfg    Config
 	client *http.Client
 	mu     sync.Mutex
-	queues map[Channel]map[string][]string
+	queues map[Channel]map[string][]queuedLine
 	quit   chan struct{}
 	wg     sync.WaitGroup
 }
@@ -53,10 +59,10 @@ func NewBatcher(cfg Config, httpClient *http.Client) *Batcher {
 	return &Batcher{
 		cfg:    cfg,
 		client: httpClient,
-		queues: map[Channel]map[string][]string{
-			ChannelLogs:        make(map[string][]string),
-			ChannelConnections: make(map[string][]string),
-			ChannelFailed:      make(map[string][]string),
+		queues: map[Channel]map[string][]queuedLine{
+			ChannelLogs:        make(map[string][]queuedLine),
+			ChannelConnections: make(map[string][]queuedLine),
+			ChannelFailed:      make(map[string][]queuedLine),
 		},
 		quit: make(chan struct{}),
 	}
@@ -78,12 +84,17 @@ func (b *Batcher) Enqueue(ch Channel, player string, line string) {
 		player = "Unknown"
 	}
 	ts := time.Now().UTC().Format("15:04:05")
-	formatted := fmt.Sprintf("[%s] %s", ts, line)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	byPlayer := b.queues[ch]
-	byPlayer[player] = append(byPlayer[player], formatted)
+	lines := byPlayer[player]
+	if n := len(lines); n > 0 && lines[n-1].Text == line {
+		lines[n-1].Count++
+		byPlayer[player] = lines
+		return
+	}
+	byPlayer[player] = append(lines, queuedLine{Time: ts, Text: line, Count: 1})
 }
 
 func (b *Batcher) loop() {
@@ -103,13 +114,13 @@ func (b *Batcher) loop() {
 
 func (b *Batcher) Flush() {
 	b.mu.Lock()
-	snapshot := make(map[Channel]map[string][]string, len(b.queues))
+	snapshot := make(map[Channel]map[string][]queuedLine, len(b.queues))
 	for ch, byPlayer := range b.queues {
 		if len(byPlayer) == 0 {
 			continue
 		}
 		snapshot[ch] = byPlayer
-		b.queues[ch] = make(map[string][]string)
+		b.queues[ch] = make(map[string][]queuedLine)
 	}
 	b.mu.Unlock()
 
@@ -153,7 +164,7 @@ func channelTitle(ch Channel) string {
 	}
 }
 
-func formatChannelMessages(ch Channel, byPlayer map[string][]string) []string {
+func formatChannelMessages(ch Channel, byPlayer map[string][]queuedLine) []string {
 	players := make([]string, 0, len(byPlayer))
 	for p := range byPlayer {
 		players = append(players, p)
@@ -171,7 +182,11 @@ func formatChannelMessages(ch Channel, byPlayer map[string][]string) []string {
 		sb.WriteString(player)
 		sb.WriteString("**\n```\n")
 		for _, l := range lines {
-			entry := l + "\n"
+			entry := fmt.Sprintf("[%s] %s", l.Time, l.Text)
+			if l.Count > 1 {
+				entry += fmt.Sprintf(" x%d", l.Count)
+			}
+			entry += "\n"
 			if sb.Len()+len(entry)+4 > MaxDiscordContentLen {
 				sb.WriteString("```")
 				sections = append(sections, sb.String())
